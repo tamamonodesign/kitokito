@@ -253,7 +253,7 @@ h1 { font-size: 24px; text-align: center; padding: 20px 0 10px; }
 
     <div class="form-section" style="background:#f0f7ff;">
       <h3>📥 棚卸しCSVをダウンロード</h3>
-      <p style="font-size:13px; color:#86868b; margin-bottom:12px;">数を書き込んでアップロードするための棚卸しシートをダウンロードします。</p>
+      <p style="font-size:13px; color:#86868b; margin-bottom:12px;">数を書き込んでアップロードするための棚卸しシートをダウンロードします。「今回の数」の列だけ書き込んでください。空欄のままの行は変更されません。</p>
       <div style="display:flex; gap:8px;">
         <button class="submit-btn ready" onclick="exportTanaoroshiTemplate()" style="margin-top:0; background:#34c759;">商品在庫CSV</button>
         <button class="submit-btn ready" onclick="exportPtanaoroshiTemplate()" style="margin-top:0; background:#34c759;">パーツ在庫CSV</button>
@@ -462,7 +462,7 @@ h1 { font-size: 24px; text-align: center; padding: 20px 0 10px; }
 
     <div class="form-section" style="background:#f0f7ff;">
       <h3>📥 CSVでまとめて入力</h3>
-      <p style="font-size:13px; color:#86868b; margin-bottom:12px;">SKU一覧をCSVでダウンロードして数を書き込み→アップロードすると、一括で棚卸し登録できます。数が変わった行だけ登録されます。</p>
+      <p style="font-size:13px; color:#86868b; margin-bottom:12px;">SKU一覧をCSVでダウンロードし、「今回の数」に数えた数を書き込んでアップロードすると、一括で棚卸し登録できます。空欄の行は変更されません（0個のときは 0 と書いてください）。</p>
       <button class="submit-btn ready" onclick="exportTanaoroshiTemplate()" style="margin-top:0; background:#34c759;">棚卸しCSVをダウンロード</button>
       <input type="file" id="tanaoroshi-csv-file" accept=".csv" style="display:none;" onchange="importTanaoroshiCSV(event)">
       <button class="submit-btn ready" onclick="document.getElementById('tanaoroshi-csv-file').click()" style="margin-top:8px; background:#5856d6;">記入したCSVをアップロード</button>
@@ -537,7 +537,7 @@ h1 { font-size: 24px; text-align: center; padding: 20px 0 10px; }
 
     <div class="form-section" style="background:#f0f7ff;">
       <h3>📥 CSVでまとめて入力</h3>
-      <p style="font-size:13px; color:#86868b; margin-bottom:12px;">パーツ一覧をCSVでダウンロードして数を書き込み→アップロードすると、一括で登録できます（全227パーツ）。数が変わった行だけ登録されます。</p>
+      <p style="font-size:13px; color:#86868b; margin-bottom:12px;">パーツ一覧をCSVでダウンロードし、「今回の数」に数えた数を書き込んでアップロードすると、一括で登録できます。空欄の行は変更されません（0個のときは 0 と書いてください）。</p>
       <button class="submit-btn ready" onclick="exportPtanaoroshiTemplate()" style="margin-top:0; background:#34c759;">パーツ棚卸しCSVをダウンロード</button>
       <input type="file" id="ptana-csv-file" accept=".csv" style="display:none;" onchange="importPtanaoroshiCSV(event)">
       <button class="submit-btn ready" onclick="document.getElementById('ptana-csv-file').click()" style="margin-top:8px; background:#5856d6;">記入したCSVをアップロード</button>
@@ -5948,6 +5948,49 @@ function downloadCSV(rows, filename) {
   URL.revokeObjectURL(url);
 }
 
+// 棚卸しCSVの読み込み（文字コードはUTF-8とExcelのShift_JISに対応）
+function parseTanaCSV(buffer) {
+  let text = new TextDecoder('utf-8').decode(buffer);
+  if (text.indexOf('数') === -1) {
+    try {
+      const sjis = new TextDecoder('shift_jis').decode(buffer);
+      if (sjis.indexOf('数') !== -1) text = sjis;
+    } catch (e) { /* shift_jisが使えない環境ではUTF-8のまま */ }
+  }
+  if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+  const lines = text.split(/\r?\n/).filter(l => l.trim());
+  const delim = (lines[0] || '').includes('\t') ? '\t' : ',';
+  return lines.map(l => l.split(delim).map(c => c.trim().replace(/^"(.*)"$/, '$1').trim()));
+}
+
+// 空欄は null（＝数えていない）、数字は数値、それ以外は NaN（＝書き間違い）を返す
+function parseTanaCount(value) {
+  const v = String(value === undefined ? '' : value).normalize('NFKC').trim();
+  if (v === '') return null;
+  return /^\d+(\.0+)?$/.test(v) ? parseInt(v, 10) : NaN;
+}
+
+// 列の名前から位置を探す。以前の形式のCSV（前回の数が最初から入っているもの）は oldFormat になる
+function findTanaColumns(header, newName, oldName) {
+  const idx = header.indexOf(newName);
+  if (idx !== -1) return { qty: idx, oldFormat: false };
+  const oldIdx = header.indexOf(oldName);
+  if (oldIdx !== -1) return { qty: oldIdx, oldFormat: true };
+  throw new Error('「' + newName + '」の列が見つかりません。ダウンロードしたCSVの1行目は消さずに使ってください。');
+}
+
+// 登録と送信。スプレッドシートに送れなかったときは必ず知らせる
+async function saveTanaRecords(newRecords, label) {
+  state.records.push(...newRecords);
+  localStorage.setItem('kitokito_records', JSON.stringify(state.records));
+  const result = await gasPost('bulkAdd', { records: newRecords });
+  if (result && result.success) {
+    alert(`${label}を ${newRecords.length}件 登録しました。`);
+  } else {
+    alert(`⚠️ ${label}をスプレッドシートに送れたか確認できませんでした。\n画面を開き直して数が反映されているか確認し、反映されていなければ、同じCSVをもう一度アップロードしてください。`);
+  }
+}
+
 function latestTanaoroshiMap() {
   const latest = {};
   state.records.filter(r => r.type === '棚卸し').forEach(r => {
@@ -5962,10 +6005,10 @@ function latestTanaoroshiMap() {
 function exportTanaoroshiTemplate() {
   const allSKUs = generateAllSKUs();
   const latest = latestTanaoroshiMap();
-  const rows = [['SKU', '商品名', 'カラー', '棚卸し数', 'B品数']];
+  const rows = [['SKU', '商品名', 'カラー', '前回の数', '前回のB品数', '今回の数', '今回のB品数']];
   allSKUs.forEach(s => {
     const l = latest[s.sku];
-    rows.push([s.sku, s.productName, s.colorCode + ' ' + s.colorName, l ? (l.quantity || 0) : 0, l ? (l.bGrade || 0) : 0]);
+    rows.push([s.sku, s.productName, s.colorCode + ' ' + s.colorName, l ? (l.quantity || 0) : '', l ? (l.bGrade || 0) : '', '', '']);
   });
   downloadCSV(rows, 'kitokito_tanaoroshi_template_' + csvDateStr() + '.csv');
 }
@@ -5974,29 +6017,35 @@ function importTanaoroshiCSV(event) {
   const file = event.target.files[0];
   if (!file) return;
   const reader = new FileReader();
-  reader.onload = function(e) {
+  reader.onload = async function(e) {
     try {
-      let text = e.target.result;
-      if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
-      const lines = text.split(/\r?\n/).filter(l => l.trim());
-      const allSKUs = generateAllSKUs();
+      const rows = parseTanaCSV(e.target.result);
+      const col = findTanaColumns(rows[0] || [], '今回の数', '棚卸し数');
+      const bCol = rows[0].indexOf(col.oldFormat ? 'B品数' : '今回のB品数');
       const skuMap = {};
-      allSKUs.forEach(s => { skuMap[s.sku] = s; });
+      generateAllSKUs().forEach(s => { skuMap[s.sku] = s; });
       const latest = latestTanaoroshiMap();
 
+      const now = new Date().toISOString();
       const newRecords = [];
+      const invalid = [];
       let skipped = 0;
-      for (let i = 1; i < lines.length; i++) {
-        const cols = lines[i].split(',');
-        const sku = (cols[0] || '').trim();
+      let blank = 0;
+      for (let i = 1; i < rows.length; i++) {
+        const cols = rows[i];
+        const sku = cols[0] || '';
         const s = skuMap[sku];
         if (!s) { if (sku) skipped++; continue; }
-        const qty = parseInt(cols[3]) || 0;
-        const bGrade = parseInt(cols[4]) || 0;
+        const qty = parseTanaCount(cols[col.qty]);
+        const bCount = bCol === -1 ? null : parseTanaCount(cols[bCol]);
+        // B品数だけ書いてある行は、良品の数の書き忘れとして知らせる
+        if (Number.isNaN(qty) || Number.isNaN(bCount) || (qty === null && bCount !== null)) { invalid.push(sku); continue; }
+        if (qty === null) { blank++; continue; }
         const prev = latest[sku];
-        if (prev && (prev.quantity || 0) === qty && (prev.bGrade || 0) === bGrade) continue;
+        const bGrade = bCount === null ? (prev ? (prev.bGrade || 0) : 0) : bCount;
+        if (col.oldFormat && prev && (prev.quantity || 0) === qty && (prev.bGrade || 0) === bGrade) continue;
         newRecords.push({
-          date: new Date().toISOString(),
+          date: now,
           type: '棚卸し',
           product: s.productCode,
           productName: s.productName,
@@ -6006,27 +6055,26 @@ function importTanaoroshiCSV(event) {
         });
       }
 
+      if (invalid.length > 0) {
+        alert(`数の書き方を確認してください（まだ何も登録していません）。\n数字だけで書けていないか、良品の数が抜けています:\n${invalid.slice(0, 15).join(', ')}${invalid.length > 15 ? ' 他' : ''}`);
+        return;
+      }
       if (newRecords.length === 0) {
-        alert('変更のある行がありませんでした。');
-        event.target.value = '';
+        alert(col.oldFormat ? '変更のある行がありませんでした。' : '「今回の数」が書かれた行がありませんでした。');
         return;
       }
-      if (!confirm(`${newRecords.length}件のSKUで棚卸し数を更新します。${skipped > 0 ? `（SKUが一致しない行が${skipped}件あり、スキップしました）` : ''}\nよろしいですか？`)) {
-        event.target.value = '';
-        return;
-      }
+      const notes = [];
+      if (blank > 0) notes.push(`空欄の${blank}件は変更しません。`);
+      if (skipped > 0) notes.push(`SKUが一致しない行が${skipped}件あり、スキップしました。`);
+      if (!confirm(`${newRecords.length}件のSKUで棚卸しの数を登録します。\n${notes.join('\n')}\nよろしいですか？`)) return;
 
-      state.records.push(...newRecords);
-      localStorage.setItem('kitokito_records', JSON.stringify(state.records));
-      gasPost('bulkAdd', { records: newRecords });
-
-      alert(`棚卸しを ${newRecords.length}件 更新しました。`);
+      await saveTanaRecords(newRecords, '棚卸し');
       refreshTanaList();
     } catch (err) {
       alert('CSVの読み込みに失敗しました: ' + err.message);
     }
   };
-  reader.readAsText(file);
+  reader.readAsArrayBuffer(file);
   event.target.value = '';
 }
 
@@ -6119,10 +6167,10 @@ function latestPtanaMap() {
 
 function exportPtanaoroshiTemplate() {
   const latest = latestPtanaMap();
-  const rows = [['パーツコード', 'カテゴリ', 'パーツ名', 'SKUグループ', '数量']];
+  const rows = [['パーツコード', 'カテゴリ', 'パーツ名', 'SKUグループ', '前回の数', '今回の数']];
   PARTS_CODE_MASTER.forEach(p => {
     const l = latest[p.partCode];
-    rows.push([p.partCode, p.category, p.partNames.join(' / '), p.skuGroup, l ? (l.quantity || 0) : 0]);
+    rows.push([p.partCode, p.category, p.partNames.join(' / '), p.skuGroup, l ? (l.quantity || 0) : '', '']);
   });
   downloadCSV(rows, 'kitokito_parts_tanaoroshi_template_' + csvDateStr() + '.csv');
 }
@@ -6131,27 +6179,31 @@ function importPtanaoroshiCSV(event) {
   const file = event.target.files[0];
   if (!file) return;
   const reader = new FileReader();
-  reader.onload = function(e) {
+  reader.onload = async function(e) {
     try {
-      let text = e.target.result;
-      if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
-      const lines = text.split(/\r?\n/).filter(l => l.trim());
+      const rows = parseTanaCSV(e.target.result);
+      const col = findTanaColumns(rows[0] || [], '今回の数', '数量');
       const partMap = {};
       PARTS_CODE_MASTER.forEach(p => { partMap[p.partCode] = p; });
       const latest = latestPtanaMap();
 
+      const now = new Date().toISOString();
       const newRecords = [];
+      const invalid = [];
       let skipped = 0;
-      for (let i = 1; i < lines.length; i++) {
-        const cols = lines[i].split(',');
-        const partCode = (cols[0] || '').trim();
+      let blank = 0;
+      for (let i = 1; i < rows.length; i++) {
+        const cols = rows[i];
+        const partCode = cols[0] || '';
         const p = partMap[partCode];
         if (!p) { if (partCode) skipped++; continue; }
-        const qty = parseInt(cols[4]) || 0;
+        const qty = parseTanaCount(cols[col.qty]);
+        if (Number.isNaN(qty)) { invalid.push(partCode); continue; }
+        if (qty === null) { blank++; continue; }
         const prev = latest[partCode];
-        if (prev && (prev.quantity || 0) === qty) continue;
+        if (col.oldFormat && prev && (prev.quantity || 0) === qty) continue;
         newRecords.push({
-          date: new Date().toISOString(),
+          date: now,
           type: 'パーツ棚卸し',
           category: p.category,
           partCode: p.partCode,
@@ -6161,27 +6213,26 @@ function importPtanaoroshiCSV(event) {
         });
       }
 
+      if (invalid.length > 0) {
+        alert(`数の書き方を確認してください（まだ何も登録していません）。\n数字だけで書けていないか、良品の数が抜けています:\n${invalid.slice(0, 15).join(', ')}${invalid.length > 15 ? ' 他' : ''}`);
+        return;
+      }
       if (newRecords.length === 0) {
-        alert('変更のある行がありませんでした。');
-        event.target.value = '';
+        alert(col.oldFormat ? '変更のある行がありませんでした。' : '「今回の数」が書かれた行がありませんでした。');
         return;
       }
-      if (!confirm(`${newRecords.length}件のパーツで在庫数を更新します。${skipped > 0 ? `（パーツコードが一致しない行が${skipped}件あり、スキップしました）` : ''}\nよろしいですか？`)) {
-        event.target.value = '';
-        return;
-      }
+      const notes = [];
+      if (blank > 0) notes.push(`空欄の${blank}件は変更しません。`);
+      if (skipped > 0) notes.push(`パーツコードが一致しない行が${skipped}件あり、スキップしました。`);
+      if (!confirm(`${newRecords.length}件のパーツでパーツ棚卸しの数を登録します。\n${notes.join('\n')}\nよろしいですか？`)) return;
 
-      state.records.push(...newRecords);
-      localStorage.setItem('kitokito_records', JSON.stringify(state.records));
-      gasPost('bulkAdd', { records: newRecords });
-
-      alert(`パーツ棚卸しを ${newRecords.length}件 更新しました。`);
+      await saveTanaRecords(newRecords, 'パーツ棚卸し');
       refreshPtanaList();
     } catch (err) {
       alert('CSVの読み込みに失敗しました: ' + err.message);
     }
   };
-  reader.readAsText(file);
+  reader.readAsArrayBuffer(file);
   event.target.value = '';
 }
 
