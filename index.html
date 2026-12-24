@@ -4076,7 +4076,18 @@ function getPendingDeliveries() {
 function getPendingKenpins() {
   const kenpins = state.records.filter(r => r.type === '検品完了');
   const nyukos = state.records.filter(r => r.type === '入庫');
-  return kenpins.filter(k => !nyukos.some(n => n.kenpinDate === k.date));
+  // 最後の棚卸しより前に検品した分は、数えた在庫に入っているので出さない。
+  // 全体管理からの在庫調整（adjustType: 'quick'）は、数え直しではないので対象外
+  const lastCount = {};
+  state.records.filter(r => r.type === '棚卸し' && r.adjustType !== 'quick').forEach(r => {
+    const key = r.product + '_' + (r.color || '').split(' ')[0];
+    if (!lastCount[key] || r.date > lastCount[key]) lastCount[key] = r.date;
+  });
+  return kenpins.filter(k => {
+    if (nyukos.some(n => n.kenpinDate === k.date)) return false;
+    const countedAt = lastCount[k.product + '_' + (k.color || '').split(' ')[0]];
+    return !countedAt || k.date > countedAt;
+  });
 }
 
 function startKenpin() {
@@ -6281,13 +6292,13 @@ function exportZentaiCSV() {
     if (r.type === '納品') agg[key].nouhin += (r.quantityOk || r.quantity || 0);
     if (r.type === '検品完了') {
       agg[key].kenpinOk += (r.quantityOk || r.quantity || 0);
-      agg[key].kenpinB += (r.bGrade || 0);
-      agg[key].kenpinRejected += (r.rejected || 0);
+      agg[key].kenpinB += (r.quantityBGrade || 0);
+      agg[key].kenpinRejected += (r.quantityRejected || 0);
       // 入庫待ち(山田)の算出用：棚卸し以降の検品完了のみカウント
       const tanaDate = agg[key].tanaDate;
       if (!tanaDate || r.date > tanaDate) {
         agg[key].kenpinOkWin += (r.quantityOk || r.quantity || 0);
-        agg[key].kenpinBWin += (r.bGrade || 0);
+        agg[key].kenpinBWin += (r.quantityBGrade || 0);
       }
     }
     if (r.type === '入庫') {
@@ -6314,7 +6325,7 @@ function exportZentaiCSV() {
     const sewing = Math.max(0, a.mochidashi - a.nouhin);
     const waitKenpin = Math.max(0, a.nouhin - (a.kenpinOk + a.kenpinB + a.kenpinRejected));
     const waitNyuko = Math.max(0, (a.kenpinOkWin + a.kenpinBWin) - a.nyukoQty - a.nyukoBWin);
-    const bGrade = a.kenpinB + a.nyukoB;
+    const bGrade = a.nyukoB; // 検品のB品は入庫の記録にも入るので、二重に数えない
     const rejected = a.kenpinRejected;
     const tanaDate = a.tanaDate || '';
     let csvSales = 0;
@@ -8007,14 +8018,14 @@ function refreshZentaiTable() {
     if (r.type === '納品') agg[key].nouhin += (r.quantityOk || r.quantity || 0);
     if (r.type === '検品完了') {
       agg[key].kenpinOk += (r.quantityOk || r.quantity || 0);
-      agg[key].kenpinB += (r.bGrade || 0);
-      agg[key].kenpinRejected += (r.rejected || 0);
+      agg[key].kenpinB += (r.quantityBGrade || 0);
+      agg[key].kenpinRejected += (r.quantityRejected || 0);
       // 入庫待ち(山田)の算出用：棚卸し以降の検品完了のみカウント。
       // 棚卸し前の検品済み分は、その棚卸しの実数にすでに織り込まれている前提のため。
       const tanaDate = agg[key].tanaDate;
       if (!tanaDate || r.date > tanaDate) {
         agg[key].kenpinOkWin += (r.quantityOk || r.quantity || 0);
-        agg[key].kenpinBWin += (r.bGrade || 0);
+        agg[key].kenpinBWin += (r.quantityBGrade || 0);
       }
     }
     if (r.type === '入庫') {
@@ -8069,7 +8080,7 @@ function refreshZentaiTable() {
     const sewing = Math.max(0, a.mochidashi - a.nouhin);
     const waitKenpin = Math.max(0, a.nouhin - (a.kenpinOk + a.kenpinB + a.kenpinRejected));
     const waitNyuko = Math.max(0, (a.kenpinOkWin + a.kenpinBWin) - a.nyukoQty - a.nyukoBWin);
-    const bGrade = a.kenpinB + a.nyukoB;
+    const bGrade = a.nyukoB; // 検品のB品は入庫の記録にも入るので、二重に数えない
     const rejected = a.kenpinRejected;
     const nyukoTotal = a.nyukoQty;
     // 販売: 棚卸し以降のCSV販売のみカウント
