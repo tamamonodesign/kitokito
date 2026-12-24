@@ -6012,13 +6012,31 @@ function latestTanaoroshiMap() {
   return latest;
 }
 
+// ショルダー版のSKU一覧（例: LBL_BL_SHO）。棚卸しの記録は、画面から登録したときと同じ形にする
+function generateShoulderSKUs() {
+  return generateAllSKUs().filter(s => SHOULDER_TANA_PRODUCTS.includes(s.skuGroup)).map(s => ({
+    ...s,
+    sku: s.sku + '_SHO',
+    productCode: s.sku + '_SHO',
+    productName: s.productName + '（ショルダー版）',
+    shoulder: true
+  }));
+}
+
+// latestTanaoroshiMap() のキー（商品コード_カラーコード）
+function tanaKey(s) {
+  return s.productCode + '_' + s.colorCode;
+}
+
 // ===== 棚卸し：CSV一括入力 =====
 function exportTanaoroshiTemplate() {
-  const allSKUs = generateAllSKUs();
   const latest = latestTanaoroshiMap();
+  // ショルダー版はレッスンバッグの全カラーと、これまでに数えたことがあるものを出す
+  const shoulderSKUs = generateShoulderSKUs().filter(s => s.skuGroup === 'LB' || latest[tanaKey(s)]);
+  const allSKUs = [...generateAllSKUs(), ...shoulderSKUs];
   const rows = [['SKU', '商品名', 'カラー', '前回の数', '前回のB品数', '今回の数', '今回のB品数']];
   allSKUs.forEach(s => {
-    const l = latest[s.sku];
+    const l = latest[tanaKey(s)];
     rows.push([s.sku, s.productName, s.colorCode + ' ' + s.colorName, l ? (l.quantity || 0) : '', l ? (l.bGrade || 0) : '', '', '']);
   });
   downloadCSV(rows, 'kitokito_tanaoroshi_template_' + csvDateStr() + '.csv');
@@ -6034,7 +6052,7 @@ function importTanaoroshiCSV(event) {
       const col = findTanaColumns(rows[0] || [], '今回の数', '棚卸し数');
       const bCol = rows[0].indexOf(col.oldFormat ? 'B品数' : '今回のB品数');
       const skuMap = {};
-      generateAllSKUs().forEach(s => { skuMap[s.sku] = s; });
+      [...generateAllSKUs(), ...generateShoulderSKUs()].forEach(s => { skuMap[s.sku] = s; });
       const latest = latestTanaoroshiMap();
 
       const now = new Date().toISOString();
@@ -6052,7 +6070,7 @@ function importTanaoroshiCSV(event) {
         // B品数だけ書いてある行は、良品の数の書き忘れとして知らせる
         if (Number.isNaN(qty) || Number.isNaN(bCount) || (qty === null && bCount !== null)) { invalid.push(sku); continue; }
         if (qty === null) { blank++; continue; }
-        const prev = latest[sku];
+        const prev = latest[tanaKey(s)];
         const bGrade = bCount === null ? (prev ? (prev.bGrade || 0) : 0) : bCount;
         if (col.oldFormat && prev && (prev.quantity || 0) === qty && (prev.bGrade || 0) === bGrade) continue;
         newRecords.push({
@@ -6062,7 +6080,8 @@ function importTanaoroshiCSV(event) {
           productName: s.productName,
           color: s.colorCode + ' ' + s.colorName,
           quantity: qty,
-          bGrade: bGrade
+          bGrade: bGrade,
+          ...(s.shoulder ? { shoulder: true } : {})
         });
       }
 
@@ -8039,6 +8058,7 @@ function refreshZentaiTable() {
     }
   });
 
+  const tanaAll = latestTanaoroshiMap();
   const directSales = getDirectSalesTotals();
 
   // 生産目標データをSKU→target のマップに(生産グループ単位)
@@ -8086,7 +8106,10 @@ function refreshZentaiTable() {
     // 販売: 棚卸し以降のCSV販売のみカウント
     const tanaDate = a.tanaDate || '';
     let csvSales = 0;
-    let shoulderSales = 0; // このSKUの累計ショルダー販売
+    // ショルダー版は、最後に数えた数を出発点にして、それ以降の動きだけを足し引きする（数えていなければ全履歴の累計）
+    const shoulderTana = tanaAll[s.sku + '_SHO_' + s.colorCode];
+    const afterShoulderTana = d => !shoulderTana || d > shoulderTana.date;
+    let shoulderSales = 0;
     state.records.filter(r => r.type === '販売').forEach(r => {
       const rSku = r.product + '_' + (r.color || '').split(' ')[0];
       if (rSku !== s.sku) return;
@@ -8095,20 +8118,23 @@ function refreshZentaiTable() {
       if (!tanaDate || salesDate > tanaDate) {
         csvSales += (r.quantity || 0);
       }
-      shoulderSales += (r.shoulderQty || 0); // ショルダー販売は期間問わず全履歴を累計
+      if (afterShoulderTana(salesDate)) shoulderSales += (r.shoulderQty || 0);
     });
     const hanbai = csvSales;
 
     // ショルダー加工納品・持ち出し累計
-    let shoulderNouhin = 0, shoulderMochidashi = 0;
+    let shoulderNouhin = 0, shoulderNouhinSinceTana = 0, shoulderMochidashi = 0;
     state.records.forEach(r => {
       const rSku = r.product + '_' + (r.color || '').split(' ')[0];
       if (rSku !== s.sku) return;
-      if (r.type === 'ショルダー加工納品') shoulderNouhin += (r.quantity || 0);
+      if (r.type === 'ショルダー加工納品') {
+        shoulderNouhin += (r.quantity || 0);
+        if (afterShoulderTana(r.date)) shoulderNouhinSinceTana += (r.quantity || 0);
+      }
       else if (r.type === 'ショルダー加工持ち出し') shoulderMochidashi += (r.quantity || 0);
     });
-    // ショルダー在庫 = 加工納品累計 - ショルダー販売累計
-    const shoulderInStock = Math.max(0, shoulderNouhin - shoulderSales);
+    // ショルダー在庫 = 最後に数えた数 + それ以降の加工納品 - それ以降のショルダー販売
+    const shoulderInStock = Math.max(0, (shoulderTana ? (shoulderTana.quantity || 0) : 0) + shoulderNouhinSinceTana - shoulderSales);
     // 加工中（持ち出し済み未納品）
     const shoulderInProcess = Math.max(0, shoulderMochidashi - shoulderNouhin);
 
